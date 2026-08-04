@@ -1323,12 +1323,25 @@ Authorization: Bearer clh_...
 
 Validates token and returns the user handle.
 
+### `POST /api/v1/skills/-/upload-url`
+
+Mints a one-shot upload URL and ticket for staging a large skill bundle
+directly in storage, bypassing the multipart body size limit below. Requires
+Bearer token auth. Returns `{ uploadUrl, uploadTicket }`.
+
 ### `POST /api/v1/skills`
 
 Publishes a new version.
 
 - Preferred: `multipart/form-data` with `payload` JSON + `files[]` blobs.
 - JSON body with `files` (storageId-based) is also accepted.
+- Large bundles: `PUT` a zip of the skill files to the `uploadUrl` from
+  `POST /api/v1/skills/-/upload-url`, then publish with `multipart/form-data`
+  containing `payload`, `bundleStorageId` (the storage id returned by the
+  `PUT`), and `bundleUploadTicket` (the ticket from the upload-url response)
+  instead of `files[]` blobs. The server unzips the bundle and applies the
+  same per-file size limit as the inline path. Use either `files[]` or the
+  `bundleStorageId`/`bundleUploadTicket` pair, never both.
 - Optional payload field: `ownerHandle`. When present, the API resolves that
   publisher server-side and requires the actor to have publisher access.
 - Optional payload field: `migrateOwner`. When `true` with `ownerHandle`, an

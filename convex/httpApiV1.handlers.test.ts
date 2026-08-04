@@ -1,6 +1,6 @@
 /* @vitest-environment node */
 import type { RateLimitArgs, RateLimitReturns } from "@convex-dev/rate-limiter";
-import { gzipSync, strFromU8, unzipSync } from "fflate";
+import { gzipSync, strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api, internal } from "./_generated/api";
 import { RATE_LIMITS } from "./lib/httpRateLimit";
@@ -7653,6 +7653,142 @@ describe("httpApiV1 handlers", () => {
     expect(new Uint8Array((await storedBlobs[3]?.arrayBuffer()) ?? new ArrayBuffer(0))).toEqual(
       opaqueBytes,
     );
+  });
+
+  it("mints an upload URL and ticket for staging a skill bundle", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({
+      userId: "users:1",
+      user: { handle: "p" },
+    } as never);
+    const runMutation = vi.fn(async (_mutation: unknown, args: Record<string, unknown>) => {
+      if (isRateLimitArgs(args)) return okRate();
+      expect(args).toEqual({ userId: "users:1" });
+      return { uploadUrl: "https://example.convex.cloud/upload/abc", uploadTicket: "ticket_1" };
+    });
+
+    const response = await __handlers.publishSkillUploadUrlV1Handler(
+      makeCtx({ runMutation }),
+      new Request("https://example.com/api/v1/skills/-/upload-url", {
+        method: "POST",
+        headers: { Authorization: "Bearer clh_test" },
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      uploadUrl: "https://example.convex.cloud/upload/abc",
+      uploadTicket: "ticket_1",
+    });
+  });
+
+  it("publishes a staged skill bundle referenced by storage id and upload ticket", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({
+      userId: "users:1",
+      user: { handle: "p" },
+    } as never);
+    vi.mocked(publishVersionForUser).mockResolvedValueOnce({
+      skillId: "s",
+      versionId: "v",
+      embeddingId: "e",
+    } as never);
+    const runMutation = vi.fn(async (_mutation: unknown, args: Record<string, unknown>) => {
+      if (isRateLimitArgs(args)) return okRate();
+      if (args.uploadTicket === "ticket_1") {
+        expect(args).toEqual({
+          uploadTicket: "ticket_1",
+          storageId: "storage:bundle",
+          userId: "users:1",
+        });
+        return null;
+      }
+      if (args.ownerHandle === "me") return { publisherId: "publishers:me" };
+      return okRate();
+    });
+
+    const bundleZip = zipSync({
+      "SKILL.md": strToU8("# Demo"),
+      "notes.md": strToU8("notes"),
+    });
+    const storageGet = vi.fn(async (id: string) => {
+      expect(id).toBe("storage:bundle");
+      return new Blob([bundleZip]);
+    });
+    const storedBlobs: Blob[] = [];
+    const store = vi.fn(async (blob: Blob) => {
+      storedBlobs.push(blob);
+      return `storage:${storedBlobs.length}`;
+    });
+
+    const form = new FormData();
+    form.set(
+      "payload",
+      JSON.stringify({
+        slug: "demo",
+        displayName: "Demo",
+        ownerHandle: "me",
+        version: "1.0.0",
+        changelog: "",
+        acceptLicenseTerms: true,
+        tags: ["latest"],
+      }),
+    );
+    form.set("bundleStorageId", "storage:bundle");
+    form.set("bundleUploadTicket", "ticket_1");
+
+    const response = await __handlers.publishSkillV1Handler(
+      makeCtx({ runMutation, storage: { get: storageGet, store } }),
+      new Request("https://example.com/api/v1/skills", {
+        method: "POST",
+        headers: { Authorization: "Bearer clh_test" },
+        body: form,
+      }),
+    );
+    if (response.status !== 200) {
+      throw new Error(await response.text());
+    }
+    expect(store).toHaveBeenCalledTimes(2);
+    const publishArgs = vi.mocked(publishVersionForUser).mock.calls[0]?.[2] as {
+      files?: Array<{ path: string; storageId: string }>;
+    };
+    expect(publishArgs.files?.map((file) => file.path).sort()).toEqual(["SKILL.md", "notes.md"]);
+  });
+
+  it("rejects a staged skill bundle publish that also includes inline files", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({
+      userId: "users:1",
+      user: { handle: "p" },
+    } as never);
+    const runMutation = vi.fn().mockResolvedValue(okRate());
+
+    const form = new FormData();
+    form.set(
+      "payload",
+      JSON.stringify({
+        slug: "demo",
+        displayName: "Demo",
+        ownerHandle: "me",
+        version: "1.0.0",
+        changelog: "",
+        acceptLicenseTerms: true,
+        tags: ["latest"],
+      }),
+    );
+    form.set("bundleStorageId", "storage:bundle");
+    form.set("bundleUploadTicket", "ticket_1");
+    form.append("files", new Blob(["hello"], { type: "text/plain" }), "SKILL.md");
+
+    const response = await __handlers.publishSkillV1Handler(
+      makeCtx({ runMutation }),
+      new Request("https://example.com/api/v1/skills", {
+        method: "POST",
+        headers: { Authorization: "Bearer clh_test" },
+        body: form,
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.text()).toMatch(/not both/i);
+    expect(publishVersionForUser).not.toHaveBeenCalled();
   });
 
   it("publish multipart resolves requested owner publisher", async () => {

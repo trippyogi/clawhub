@@ -2,10 +2,11 @@
 import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { strToU8, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import type { SkillOrigin } from "./skills";
 import {
+  buildSkillBundleZip,
   buildSkillFingerprint,
   extractGitHubZipPathToDir,
   extractZipToDir,
@@ -16,7 +17,10 @@ import {
   listTextFiles,
   readLockfile,
   readSkillOrigin,
+  SKILL_INLINE_MULTIPART_MAX_BYTES,
   sha256Hex,
+  shouldStageSkillBundle,
+  totalSkillFileBytes,
   writeLockfile,
   writeSkillOrigin,
 } from "./skills";
@@ -223,6 +227,31 @@ describe("skills", () => {
       { path: "b.txt", sha256: sha256Hex(strToU8("b")) },
     ]);
     expect(fingerprint).toBe(expected);
+  });
+
+  it("decides inline vs staged upload based on total bytes", () => {
+    const small = [{ bytes: strToU8("a") }, { bytes: strToU8("b") }];
+    expect(totalSkillFileBytes(small)).toBe(2);
+    expect(shouldStageSkillBundle(small)).toBe(false);
+
+    const large = [{ bytes: new Uint8Array(SKILL_INLINE_MULTIPART_MAX_BYTES + 1) }];
+    expect(totalSkillFileBytes(large)).toBe(SKILL_INLINE_MULTIPART_MAX_BYTES + 1);
+    expect(shouldStageSkillBundle(large)).toBe(true);
+
+    const exactly = [{ bytes: new Uint8Array(SKILL_INLINE_MULTIPART_MAX_BYTES) }];
+    expect(shouldStageSkillBundle(exactly)).toBe(false);
+  });
+
+  it("builds a zip bundle that round-trips paths and bytes", () => {
+    const files = [
+      { relPath: "SKILL.md", bytes: strToU8("# Demo") },
+      { relPath: "assets/notes.txt", bytes: strToU8("notes") },
+    ];
+    const zip = buildSkillBundleZip(files);
+    const entries = unzipSync(zip);
+    expect(Object.keys(entries).sort()).toEqual(["SKILL.md", "assets/notes.txt"]);
+    expect(new TextDecoder().decode(entries["SKILL.md"])).toBe("# Demo");
+    expect(new TextDecoder().decode(entries["assets/notes.txt"])).toBe("notes");
   });
 
   it("hashes every eligible file inside a downloaded zip deterministically", () => {

@@ -1,14 +1,21 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import semver from "semver";
-import { apiRequest, apiRequestForm, registryUrl } from "../../http.js";
+import { apiRequest, apiRequestForm, registryUrl, uploadBinary } from "../../http.js";
 import {
+  ApiCliUploadUrlResponseSchema,
   ApiRoutes,
+  ApiUploadFileResponseSchema,
   ApiV1PublishResponseSchema,
   ApiV1SkillResolveResponseSchema,
   ApiV1WhoamiResponseSchema,
 } from "../../schema/index.js";
-import { hashSkillFiles, listSkillFiles } from "../../skills.js";
+import {
+  buildSkillBundleZip,
+  hashSkillFiles,
+  listSkillFiles,
+  shouldStageSkillBundle,
+} from "../../skills.js";
 import { getOptionalAuthToken, requireAuthToken } from "../authToken.js";
 import { getRegistry } from "../registry.js";
 import { sanitizeSlug, titleCase } from "../slug.js";
@@ -188,14 +195,20 @@ export async function cmdPublish(
       }),
     );
 
-    let index = 0;
-    for (const file of filesOnDisk) {
-      index += 1;
-      if (spinner) spinner.text = `Uploading ${file.relPath} (${index}/${filesOnDisk.length})`;
-      const blob = new Blob([Buffer.from(file.bytes)], {
-        type: file.contentType ?? "application/octet-stream",
-      });
-      form.append("files", blob, file.relPath);
+    if (shouldStageSkillBundle(filesOnDisk)) {
+      const staged = await stageSkillBundleUpload(registry, token, filesOnDisk, spinner);
+      form.set("bundleStorageId", staged.storageId);
+      form.set("bundleUploadTicket", staged.uploadTicket);
+    } else {
+      let index = 0;
+      for (const file of filesOnDisk) {
+        index += 1;
+        if (spinner) spinner.text = `Uploading ${file.relPath} (${index}/${filesOnDisk.length})`;
+        const blob = new Blob([Buffer.from(file.bytes)], {
+          type: file.contentType ?? "application/octet-stream",
+        });
+        form.append("files", blob, file.relPath);
+      }
     }
 
     if (spinner) spinner.text = `Publishing ${slug}@${version}`;
@@ -241,6 +254,32 @@ export async function cmdPublish(
     spinner?.fail(formatError(error));
     throw error;
   }
+}
+
+// Large skill bundles (many/large files) would exceed the platform edge body
+// limit if sent inline as multipart parts. Instead, zip the bundle, mint a
+// one-shot upload URL + ticket, PUT the zip directly to storage, then reference
+// it by storageId + ticket in the (small) publish request. Mirrors the
+// clawpack-staging flow used by "clawhub package publish" for large archives.
+async function stageSkillBundleUpload(
+  registry: string,
+  token: string,
+  files: Array<{ relPath: string; bytes: Uint8Array }>,
+  spinner: ReturnType<typeof createCrabLoader> | null,
+) {
+  if (spinner) spinner.text = "Preparing skill bundle for staged upload";
+  const bundleBytes = buildSkillBundleZip(files);
+  const { uploadUrl, uploadTicket } = await apiRequest(
+    registry,
+    { method: "POST", path: ApiRoutes.skillsUploadUrl, token },
+    ApiCliUploadUrlResponseSchema,
+  );
+  if (spinner) spinner.text = "Uploading skill bundle";
+  const result = await uploadBinary(
+    { url: uploadUrl, bytes: bundleBytes, contentType: "application/zip" },
+    ApiUploadFileResponseSchema,
+  );
+  return { storageId: result.storageId, uploadTicket };
 }
 
 function parseCsv(value: string | undefined) {

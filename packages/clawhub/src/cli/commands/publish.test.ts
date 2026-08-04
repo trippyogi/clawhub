@@ -660,6 +660,55 @@ describe("cmdPublish", () => {
     }
   });
 
+  it("stages large skill bundles via upload URL instead of inline multipart files", async () => {
+    const workdir = await makeTmpWorkdir();
+    try {
+      const folder = join(workdir, "big-skill");
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, "SKILL.md"), "# Skill\n", "utf8");
+      await writeFile(join(folder, "payload.bin"), Buffer.alloc(4 * 1024 * 1024 + 10, 7));
+
+      httpMocks.apiRequest.mockImplementation(async (_registry: unknown, request: unknown) => {
+        const req = request as { path?: string };
+        if (req.path === "/api/v1/whoami") return { user: { handle: "me" } };
+        if (req.path === "/api/v1/skills/-/upload-url") {
+          return { uploadUrl: "https://clawhub.ai/upload/xyz", uploadTicket: "ticket_1" };
+        }
+        return { match: null, latestVersion: null };
+      });
+      httpMocks.uploadBinary.mockResolvedValueOnce({ storageId: "storage_1" });
+      httpMocks.apiRequestForm.mockResolvedValueOnce({
+        ok: true,
+        skillId: "skill_1",
+        versionId: "ver_1",
+        publicationStatus: "published",
+      });
+
+      const result = await cmdPublish(makeOpts(workdir), "big-skill", {});
+
+      expect(result.status).toBe("published");
+      expect(httpMocks.uploadBinary).toHaveBeenCalledTimes(1);
+      const uploadArgs = httpMocks.uploadBinary.mock.calls[0]?.[0] as {
+        url?: string;
+        bytes?: Uint8Array;
+      };
+      expect(uploadArgs?.url).toBe("https://clawhub.ai/upload/xyz");
+      expect(uploadArgs?.bytes).toBeInstanceOf(Uint8Array);
+
+      const publishCall = httpMocks.apiRequestForm.mock.calls.find((call) => {
+        const req = call[1] as { path?: string } | undefined;
+        return req?.path === "/api/v1/skills";
+      });
+      if (!publishCall) throw new Error("Missing publish call");
+      const publishForm = (publishCall[1] as { form?: FormData }).form as FormData;
+      expect(publishForm.get("bundleStorageId")).toBe("storage_1");
+      expect(publishForm.get("bundleUploadTicket")).toBe("ticket_1");
+      expect(publishForm.getAll("files")).toHaveLength(0);
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
   it('rejects plugin folders with guidance to use "clawhub package publish"', async () => {
     const workdir = await makeTmpWorkdir();
     try {

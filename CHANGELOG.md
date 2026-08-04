@@ -20,6 +20,7 @@
 - API: keep successful rate-limit checks available when retention metadata writes contend, while preserving fail-closed enforcement for authoritative counter conflicts.
 - CLI: accept npm 12's package-keyed `npm pack --json` output when building ClawPacks while retaining compatibility with earlier npm array output.
 - Web/API: preserve JSON, SSR, and OG responses through the Convex proxy after the H3 response-wrapper update.
+- CLI/API: stage large skill bundles through a storage upload URL instead of an inline multipart request, so publishes that would exceed the platform's edge body limit no longer fail with a raw `413`.
 
 ## 0.23.1 - 2026-06-29
 
